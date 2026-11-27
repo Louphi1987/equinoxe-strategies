@@ -1,16 +1,16 @@
+from __future__ import annotations
 # coding: utf-8
-# equinoxe_strategie.py — version complète refondue avec diversité + mémoire  
+# bot.py — Actualités et édition boursière Equinoxes stratégies
 
 
 # =========================
 # Dépendances   (requirements)
 # =========================
-# pip install atproto feedparser requests beautifulsoup4 python-dateutil
+# python -m pip install -r requirements.txt (inclure matplotlib>=3.8)
 
-import os, re, json, requests, feedparser
+import os, re, json
 from datetime import date, datetime, timezone, timedelta
-from bs4 import BeautifulSoup
-from atproto import Client, models
+from pathlib import Path
 from difflib import SequenceMatcher
 
 
@@ -18,22 +18,31 @@ from difflib import SequenceMatcher
 # =======================
 # Chargement configuration
 # =======================
-CFG = json.load(open("config.json", "r", encoding="utf-8"))
+def load_news_config():
+    global CFG, BELIEFS, THRESH, MAX_PER_FEED, SOURCES, SOCIAL, POSTING
+    global HISTORY_FILE, HISTORY_DAYS, TOP_K_SAMPLE, DIVERSITY_PENALTY
+    global SIM_TITLE_THRESH, RECENCY_HALF_LIFE_D
+    global requests, feedparser, BeautifulSoup, Client, models
+    import requests, feedparser
+    from bs4 import BeautifulSoup
+    from atproto import Client, models
+    with Path(__file__).with_name("config.json").open(encoding="utf-8") as config:
+        CFG = json.load(config)
 
-BELIEFS = CFG["belief_weights"]
-THRESH = CFG["score_threshold"]
-MAX_PER_FEED = CFG.get("max_items_per_feed", 12)
-SOURCES = CFG["sources"]
-SOCIAL = CFG.get("social_rules", {})
-POSTING = CFG.get("posting", {})
+    BELIEFS = CFG["belief_weights"]
+    THRESH = CFG["score_threshold"]
+    MAX_PER_FEED = CFG.get("max_items_per_feed", 12)
+    SOURCES = CFG["sources"]
+    SOCIAL = CFG.get("social_rules", {})
+    POSTING = CFG.get("posting", {})
 
-# ---- Nouvelles clés (avec défauts sûrs)
-HISTORY_FILE = CFG.get("history_file", "history.json")
-HISTORY_DAYS = int(CFG.get("history_days", 10))
-TOP_K_SAMPLE = int(CFG.get("top_k_sample", 5))
-DIVERSITY_PENALTY = float(CFG.get("diversity_penalty", 0.12))
-SIM_TITLE_THRESH = float(CFG.get("sim_title_thresh", 0.78))
-RECENCY_HALF_LIFE_D = float(CFG.get("recency_half_life_days", 5))
+    # ---- Nouvelles clés (avec défauts sûrs)
+    HISTORY_FILE = CFG.get("history_file", "history.json")
+    HISTORY_DAYS = int(CFG.get("history_days", 10))
+    TOP_K_SAMPLE = int(CFG.get("top_k_sample", 5))
+    DIVERSITY_PENALTY = float(CFG.get("diversity_penalty", 0.12))
+    SIM_TITLE_THRESH = float(CFG.get("sim_title_thresh", 0.78))
+    RECENCY_HALF_LIFE_D = float(CFG.get("recency_half_life_days", 5))
 
 # ===============
 # Hugging Face API
@@ -574,8 +583,7 @@ def maybe_follow_accounts(client: Client, cfg: dict) -> int:
 # Main
 # =====
 def main():
-    if not os.environ.get("HF_TOKEN"):
-        raise SystemExit("Missing HF_TOKEN")
+    load_news_config()
 
     best = pick_best_item()
     if not best:
@@ -595,7 +603,7 @@ def main():
         return
 
     # Construction du contenu
-    if even_day:
+    if even_day and os.environ.get("HF_TOKEN"):
         context, fulltext = build_context(title, summary, link)
         signals = extract_signals(fulltext or context)
         hints = make_fact_hints(signals)
@@ -610,8 +618,10 @@ def main():
         teaser = f"Lecture conseillée 👇 {title}"
         res = post_bsky(c, teaser, link=link, include_link=include_link_main)
 
-    # Mémoriser si posté (y compris DRY_RUN)
-    posted = bool(res) or os.environ.get("DRY_RUN") == "1"
+    if os.environ.get("DRY_RUN") == "1":
+        return
+
+    posted = bool(res)
     if posted and link:
         remember_post(link, title)
 
@@ -626,5 +636,225 @@ def main():
     except Exception:
         pass
 
+# --- Édition boursière. Installation pour le rendu : python -m pip install matplotlib
+# Exemple : python bot.py marche --csv clotures.csv --source "Euronext"
+# CSV UTF-8, dates ISO, cours en EUR, point décimal, lignes de clôture communes :
+# date,spatial,robotique,crypto
+# Séries envisagées : IE000YU9K6K2, LU1861132840, CH0445689208, lignes EUR.
+# Ajouter --publier pour envoyer le PNG via BSKY_HANDLE et BSKY_PASSWORD.
+# --url accepte un fichier CSV HTTPS de même format, si la récupération est permise.
+
+THEMES = (
+    ("Spatial", "spatial", "du spatial", "#146652"),
+    ("Robotique & IA", "robotique", "de la robotique et de l’IA", "#385ba0"),
+    ("Crypto", "crypto", "de la crypto", "#964d32"),
+)
+
+
+def market_closes(args):
+    import csv
+    from decimal import Decimal, InvalidOperation
+    from io import StringIO
+    from urllib.parse import urlparse
+    from urllib.request import urlopen
+
+    size_limit = 2_000_000
+    if args.url:
+        if urlparse(args.url).scheme != "https":
+            raise ValueError("Le fichier distant doit être accessible en HTTPS.")
+        with urlopen(args.url, timeout=25) as response:
+            data = response.read(size_limit + 1)
+    else:
+        with args.csv.open("rb") as file:
+            data = file.read(size_limit + 1)
+    if len(data) > size_limit:
+        raise ValueError("Le CSV dépasse 2 Mo.")
+    reader = csv.DictReader(StringIO(data.decode("utf-8-sig")))
+    keys = [theme[1] for theme in THEMES]
+    if not reader.fieldnames or not {"date", *keys}.issubset(reader.fieldnames):
+        raise ValueError("Colonnes requises : date,spatial,robotique,crypto")
+    rows = {}
+    for row in reader:
+        try:
+            day = date.fromisoformat(row["date"])
+            prices = tuple(Decimal(row[key]) for key in keys)
+            if day in rows or any(not value.is_finite() or value <= 0 for value in prices):
+                raise ValueError()
+        except (ValueError, TypeError, InvalidOperation) as error:
+            raise ValueError(f"CSV ligne {reader.line_num} : date en double ou clôture invalide.") from error
+        rows[day] = prices
+    return rows
+
+
+def market_period(args):
+    from zoneinfo import ZoneInfo
+
+    today = datetime.now(ZoneInfo("Europe/Brussels")).date()
+    cutoff = args.fin
+    if cutoff is None and args.periode == "semaine":
+        cutoff = today - timedelta(days=(today.weekday() - 5) % 7 + 1)
+    elif cutoff is None:
+        cutoff = today.replace(day=1) - timedelta(days=1)
+    if cutoff >= today:
+        raise ValueError("Choisis une date de fin déjà passée.")
+    if args.periode == "semaine":
+        start = cutoff - timedelta(days=cutoff.weekday())
+    elif args.periode == "mois":
+        start = cutoff.replace(day=1)
+    else:
+        start = cutoff.replace(month=1, day=1)
+    return start, cutoff
+
+
+def market_series(rows, start, cutoff):
+    earlier = [day for day in rows if day < start]
+    days = sorted(day for day in rows if start <= day <= cutoff)
+    if not earlier or not days:
+        raise ValueError("Il faut des clôtures dans la période et avant son début.")
+    baseline = max(earlier)
+    expected_end = cutoff - timedelta(days=max(0, cutoff.weekday() - 4))
+    if (start - baseline).days > 5 or days[-1] != expected_end:
+        raise ValueError("Clôture de référence manquante. En cas de jour férié en fin de période, indique la dernière séance avec --fin.")
+    days.insert(0, baseline)
+    series = [[(rows[day][index] / rows[baseline][index] - 1) * 100 for day in days]
+              for index in range(len(THEMES))]
+    return days, series
+
+
+def format_change(value):
+    rounded = round(value, 1)
+    if rounded == 0:
+        return "0,0 %"
+    return f"{rounded:+.1f}".replace(".", ",").replace("-", "−") + " %"
+
+
+def market_verdict(series, period):
+    from decimal import Decimal
+
+    endings = [values[-1] for values in series]
+    top = max(endings)
+    leaders = [i for i, value in enumerate(endings) if round(value, 1) == round(top, 1)]
+    result = format_change(top)
+    if len(leaders) > 1:
+        names = " et ".join(THEMES[index][0] for index in leaders)
+        return f"{names} à égalité à l’arrondi · {result}"
+    name, _, wording, _ = THEMES[leaders[0]]
+    if top < 0:
+        return f"{name} résiste le mieux · {result}"
+    if top == Decimal(0):
+        return f"{name} termine stable et en tête · {result}"
+    label = {"semaine": "Semaine", "mois": "Mois", "ytd": "En tête depuis janvier"}[period]
+    return f"{label} {wording} · {result}" if period != "ytd" else f"{label} : {name} · {result}"
+
+
+def draw_market_chart(path, days, series, verdict, source, period):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import FuncFormatter, MaxNLocator
+
+    background, ink, muted = "#f7f4ec", "#202a2c", "#586365"
+    figure = plt.figure(figsize=(12, 6.5), facecolor=background)
+    label = {"semaine": "LA SEMAINE", "mois": "LE MOIS", "ytd": "DEPUIS JANVIER"}[period]
+    figure.text(.065, .91, label, fontsize=13, weight="bold", color="#146652")
+    figure.text(.063, .807, "Equinoxes stratégies", fontsize=40, family="DejaVu Serif", color=ink)
+    figure.text(.065, .746, "L’évolution des valeurs auxquelles nous croyons.", fontsize=15, color=muted)
+    figure.text(.065, .697, f"{days[0]:%d/%m/%Y} → {days[-1]:%d/%m/%Y}", fontsize=11, color=muted)
+    low = min(float(min(values)) for values in series)
+    high = max(float(max(values)) for values in series)
+    padding = max((high - low) * .11, .3)
+    tick_indices = sorted({round(i * (len(days) - 1) / min(5, len(days) - 1))
+                           for i in range(min(6, len(days)))})
+    for index, ((name, _, _, color), values) in enumerate(zip(THEMES, series)):
+        x = .08 + .303 * index
+        figure.text(x, .626, name, fontsize=17, weight="bold", color=ink)
+        figure.text(x, .551, format_change(values[-1]), fontsize=26, weight="bold", color=color)
+        ax = figure.add_axes([x, .28, .235, .249], facecolor=background)
+        points = range(len(days))
+        numeric = [float(value) for value in values]
+        ax.plot(points, numeric, color=color, lw=2.7, zorder=3)
+        ax.fill_between(points, 0, numeric, color=color, alpha=.09)
+        ax.scatter(len(days) - 1, numeric[-1], color=color, s=36, zorder=4)
+        ax.set(ylim=(low - padding, high + padding), xticks=tick_indices,
+               xticklabels=[days[i].strftime("%d/%m") for i in tick_indices])
+        ax.yaxis.set_major_locator(MaxNLocator(4))
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{value:g} %".replace(".", ",")))
+        ax.grid(axis="y", color="#dfddd5", linewidth=.7)
+        ax.axhline(0, color="#8e9693", lw=1)
+        ax.tick_params(length=0, labelsize=9, colors=muted)
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+    figure.add_artist(plt.Line2D([.065, .935], [.204, .204], transform=figure.transFigure, color="#c8cec5"))
+    figure.text(.065, .115, verdict, fontsize=20, family="DejaVu Serif", weight="bold", color="#146652")
+    figure.text(.065, .049, f"Départ en base 100 · EUR · Source : {source} · Calculs Equinoxes stratégies",
+                fontsize=10, color=muted)
+    figure.savefig(path, dpi=144)
+    plt.close(figure)
+
+
+def publish_market(args, image, caption, alt):
+    from atproto import Client
+
+    handle, password = os.getenv("BSKY_HANDLE"), os.getenv("BSKY_PASSWORD")
+    if not handle or not password:
+        raise ValueError("Renseigne BSKY_HANDLE et BSKY_PASSWORD pour publier.")
+    client = Client()
+    profile = client.login(handle, password)
+    repo = profile.did
+    collection = "app.bsky.feed.post"
+    rkey = f"equinoxes-{args.periode}-{args.cutoff.isoformat()}"
+    blob = client.upload_blob(image.read_bytes()).blob
+    client.com.atproto.repo.create_record({
+        "repo": repo, "collection": collection, "rkey": rkey,
+        "record": {
+            "$type": collection, "text": caption, "langs": ["fr"],
+            "createdAt": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "embed": {"$type": "app.bsky.embed.images",
+                      "images": [{"image": blob.model_dump(by_alias=True, exclude_none=True), "alt": alt,
+                                  "aspectRatio": {"width": 1728, "height": 936}}]},
+        },
+    })
+
+
+def market_main(arguments):
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Génère l’édition boursière Equinoxes stratégies.")
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--csv", type=Path)
+    inputs.add_argument("--url", help="URL HTTPS d’un CSV autorisé")
+    parser.add_argument("--source", required=True, help="Source réelle des clôtures en EUR")
+    parser.add_argument("--periode", choices=("semaine", "mois", "ytd"), default="semaine")
+    parser.add_argument("--fin", type=date.fromisoformat, help="Date de fin ISO (AAAA-MM-JJ)")
+    parser.add_argument("--sortie", type=Path, default=Path("equinoxes.png"))
+    parser.add_argument("--publier", action="store_true")
+    args = parser.parse_args(arguments)
+    try:
+        source = args.source.strip()
+        if not source or len(source) > 65 or not source.isprintable():
+            raise ValueError("Indique une source réelle sur une ligne (65 caractères maximum).")
+        if args.sortie.suffix.lower() != ".png":
+            raise ValueError("La sortie doit être un fichier PNG.")
+        start, args.cutoff = market_period(args)
+        days, series = market_series(market_closes(args), start, args.cutoff)
+        verdict = market_verdict(series, args.periode)
+        draw_market_chart(args.sortie, days, series, verdict, source, args.periode)
+        values = " · ".join(f"{theme[0]} {format_change(points[-1])}"
+                            for theme, points in zip(THEMES, series))
+        caption = f"Equinoxes stratégies · {days[-1]:%d/%m/%Y}\n{verdict}\n{values}\nSource : {source}."
+        args.sortie.with_suffix(".txt").write_text(caption + "\n", encoding="utf-8")
+        print(caption)
+        if args.publier and os.getenv("DRY_RUN") != "1":
+            alt = f"Courbes en base 100 du {days[0]:%d/%m/%Y} au {days[-1]:%d/%m/%Y}. {values}."
+            publish_market(args, args.sortie, caption, alt)
+    except (ValueError, OSError) as error:
+        parser.exit(1, f"Édition indisponible : {error}\n")
+
+
 if __name__ == "__main__":
-    main()
+    import sys
+
+    if sys.argv[1:2] == ["marche"]:
+        market_main(sys.argv[2:])
+    else:
+        main()
