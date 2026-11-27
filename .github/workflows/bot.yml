@@ -2,63 +2,116 @@ name: equinoxe-bot
 
 on:
   schedule:
-    - cron: "30 08 * * *"   # ~10:30 Europe/Brussels (été)
-  workflow_dispatch: {}
+    - cron: "30 8 * * *"  # Actualités, 08:30 UTC
+    - cron: "15 8 * * 6"  # Graphique, samedi à 08:15 UTC
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Choisir le mode"
+        type: choice
+        default: actualites
+        options:
+          - actualites
+          - apercu-marche
+
+permissions:
+  contents: read
 
 jobs:
-  run:
+  actualites:
+    if: >-
+      github.event.schedule == '30 8 * * *' ||
+      (github.event_name == 'workflow_dispatch' && inputs.mode == 'actualites')
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      # On calcule une clé de cache "quotidienne" (YYYY-MM-DD)
-      - name: Compute day key
+      - name: Calculer la clé du jour
         id: day
-        run: echo "day=$(date +%F)" >> $GITHUB_OUTPUT
+        run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
 
-      # On restaure le cache de history.json (s’il existe)
-      - name: Restore history cache
-        id: cache-history
+      - name: Restaurer l’historique
         uses: actions/cache/restore@v4
         with:
           path: history.json
-          # clé du jour (exacte) ; sinon on prend la plus récente avec le même préfixe
-          key: history-${{ hashFiles('config.json') }}-${{ steps.day.outputs.day }}
+          key: history-${{ hashFiles('config.json') }}-${{ steps.day.outputs.day }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             history-${{ hashFiles('config.json') }}-${{ steps.day.outputs.day }}-
             history-${{ hashFiles('config.json') }}-
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: "pip"
+          cache: pip
 
-      - name: Install deps
-        run: pip install atproto feedparser requests beautifulsoup4 python-dateutil
+      - name: Installer les dépendances
+        run: python -m pip install -r requirements.txt
 
-      # Option DRY_RUN pour tester
-      # - name: Run bot (dry-run)
-      #   env:
-      #     HF_TOKEN: ${{ secrets.HF_TOKEN }}
-      #     BSKY_HANDLE: ${{ secrets.BSKY_HANDLE }}
-      #     BSKY_PASSWORD: ${{ secrets.BSKY_PASSWORD }}
-      #     DRY_RUN: "1"
-      #   run: python bot.py
-
-      - name: Run bot
+      - name: Publier les actualités
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           BSKY_HANDLE: ${{ secrets.BSKY_HANDLE }}
           BSKY_PASSWORD: ${{ secrets.BSKY_PASSWORD }}
         run: python bot.py
 
-      # On sauvegarde (ou met à jour) le cache avec une clé unique par run,
-      # et les restaurations futures utiliseront le préfixe (restore-keys) pour retrouver la plus récente.
-      - name: Save updated history cache
-        if: always()
+      - name: Sauvegarder l’historique
+        if: always() && hashFiles('history.json') != ''
         uses: actions/cache/save@v4
         with:
           path: history.json
-          key: history-${{ hashFiles('config.json') }}-${{ steps.day.outputs.day }}-${{ github.run_id }}
+          key: history-${{ hashFiles('config.json') }}-${{ steps.day.outputs.day }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+  marche:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.mode == 'apercu-marche') ||
+      (github.event.schedule == '15 8 * * 6' && vars.PUBLISH_MARKET == 'true')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Installer les dépendances
+        run: python -m pip install -r requirements.txt
+
+      - name: Générer l’édition
+        env:
+          CLOSES_URL: ${{ vars.MARKET_CLOSES_URL }}
+          CLOSES_SOURCE: ${{ vars.MARKET_SOURCE }}
+          BSKY_HANDLE: ${{ secrets.BSKY_HANDLE }}
+          BSKY_PASSWORD: ${{ secrets.BSKY_PASSWORD }}
+        run: |
+          if [[ -z "$CLOSES_SOURCE" ]]; then
+            echo "::error::Renseigne MARKET_SOURCE avec le nom de la source réelle."
+            exit 1
+          fi
+
+          if [[ -n "$CLOSES_URL" ]]; then
+            input=(--url "$CLOSES_URL")
+          elif [[ -f clotures.csv ]]; then
+            input=(--csv clotures.csv)
+          else
+            echo "::error::Ajoute clotures.csv à la racine ou renseigne MARKET_CLOSES_URL."
+            exit 1
+          fi
+
+          publication=()
+          if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
+            publication=(--publier)
+          fi
+
+          python bot.py marche "${input[@]}" \
+            --source "$CLOSES_SOURCE" \
+            --sortie equinoxes.png \
+            "${publication[@]}"
+
+      - name: Récupérer le PNG et le texte
+        uses: actions/upload-artifact@v4
+        with:
+          name: equinoxes-marche
+          path: |
+            equinoxes.png
+            equinoxes.txt
