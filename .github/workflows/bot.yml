@@ -2,17 +2,19 @@ name: equinoxe-bot
 
 on:
   schedule:
-    - cron: "30 8 * * *"  # Actualités, 08:30 UTC
-    - cron: "15 8 * * 6"  # Graphique, samedi à 08:15 UTC
+    - cron: "30 8 * * *"
+    - cron: "15 8 * * 2-5"  # Collecte de la séance précédente
+    - cron: "15 8 * * 6"    # Collecte du vendredi et édition
   workflow_dispatch:
     inputs:
       mode:
-        description: "Choisir le mode"
+        description: Choisir le mode
         type: choice
         default: actualites
         options:
           - actualites
           - apercu-marche
+          - collecte-marche
 
 permissions:
   contents: read
@@ -25,93 +27,76 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Calculer la clé du jour
-        id: day
-        run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
-
-      - name: Restaurer l’historique
-        uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@v4
         with:
           path: history.json
-          key: history-${{ hashFiles('config.json') }}-${{ steps.day.outputs.day }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            history-${{ hashFiles('config.json') }}-${{ steps.day.outputs.day }}-
-            history-${{ hashFiles('config.json') }}-
-
+          key: history-${{ hashFiles('config.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: history-${{ hashFiles('config.json') }}-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: pip
-
-      - name: Installer les dépendances
-        run: python -m pip install -r requirements.txt
-
-      - name: Publier les actualités
+      - run: python -m pip install -r requirements.txt
+      - run: python bot.py
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           BSKY_HANDLE: ${{ secrets.BSKY_HANDLE }}
           BSKY_PASSWORD: ${{ secrets.BSKY_PASSWORD }}
-        run: python bot.py
-
-      - name: Sauvegarder l’historique
+      - uses: actions/cache/save@v4
         if: always() && hashFiles('history.json') != ''
-        uses: actions/cache/save@v4
         with:
           path: history.json
-          key: history-${{ hashFiles('config.json') }}-${{ steps.day.outputs.day }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: history-${{ hashFiles('config.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   marche:
     if: >-
-      (github.event_name == 'workflow_dispatch' && inputs.mode == 'apercu-marche') ||
-      (github.event.schedule == '15 8 * * 6' && vars.PUBLISH_MARKET == 'true')
+      github.event.schedule == '15 8 * * 2-5' ||
+      github.event.schedule == '15 8 * * 6' ||
+      (github.event_name == 'workflow_dispatch' && inputs.mode != 'actualites')
     runs-on: ubuntu-latest
+    concurrency:
+      group: equinoxes-marche-${{ github.ref }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip
+      - uses: actions/cache/restore@v4
+        with:
+          path: equinoxes-euronext.csv
+          key: equinoxes-euronext-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: equinoxes-euronext-v1-
+      - name: Collecter la séance Euronext précédente
+        run: python bot.py collecter-euronext
+      - uses: actions/cache/save@v4
+        with:
+          path: equinoxes-euronext.csv
+          key: equinoxes-euronext-v1-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: Installer les dépendances
-        run: python -m pip install -r requirements.txt
-
-      - name: Générer l’édition
-        env:
-          CLOSES_URL: ${{ vars.MARKET_CLOSES_URL }}
-          CLOSES_SOURCE: ${{ vars.MARKET_SOURCE }}
-          BSKY_HANDLE: ${{ secrets.BSKY_HANDLE }}
-          BSKY_PASSWORD: ${{ secrets.BSKY_PASSWORD }}
+      - name: Générer l’édition hebdomadaire
+        id: edition
+        if: inputs.mode == 'apercu-marche' || github.event.schedule == '15 8 * * 6'
         run: |
-          if [[ -z "$CLOSES_SOURCE" ]]; then
-            echo "::error::Renseigne MARKET_SOURCE avec le nom de la source réelle."
-            exit 1
-          fi
+          python -m pip install -r requirements.txt
+          python bot.py marche --csv equinoxes-euronext.csv             --source "Euronext Paris · transactions différées"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
 
-          if [[ -n "$CLOSES_URL" ]]; then
-            input=(--url "$CLOSES_URL")
-          elif [[ -f clotures.csv ]]; then
-            input=(--csv clotures.csv)
-          else
-            echo "::error::Ajoute clotures.csv à la racine ou renseigne MARKET_CLOSES_URL."
-            exit 1
-          fi
-
-          publication=()
-          if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
-            publication=(--publier)
-          fi
-
-          python bot.py marche "${input[@]}" \
-            --source "$CLOSES_SOURCE" \
-            --sortie equinoxes.png \
-            "${publication[@]}"
-
-      - name: Récupérer le PNG et le texte
+      - name: Télécharger le graphique
+        if: steps.edition.outputs.ready == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: equinoxes-marche
           path: |
             equinoxes.png
             equinoxes.txt
+
+      - name: Publier sur Bluesky
+        if: >-
+          steps.edition.outputs.ready == 'true' &&
+          github.event.schedule == '15 8 * * 6' && vars.PUBLISH_MARKET == 'true'
+        env:
+          BSKY_HANDLE: ${{ secrets.BSKY_HANDLE }}
+          BSKY_PASSWORD: ${{ secrets.BSKY_PASSWORD }}
+        run: |
+          python bot.py marche --csv equinoxes-euronext.csv             --source "Euronext Paris · transactions différées" --publier
