@@ -640,7 +640,7 @@ def main():
 # Exemple : python bot.py marche --csv clotures.csv --source "Euronext"
 # CSV UTF-8, dates ISO, cours en EUR, point décimal, lignes de clôture communes :
 # date,spatial,robotique,crypto
-# Séries envisagées : IE000YU9K6K2, LU1861132840, CH0445689208, lignes EUR.
+# Séries Euronext : IE000YU9K6K2, LU1861132840, CH1135202179, lignes EUR.
 # Ajouter --publier pour envoyer le PNG via BSKY_HANDLE et BSKY_PASSWORD.
 # --url accepte un fichier CSV HTTPS de même format, si la récupération est permise.
 
@@ -684,6 +684,100 @@ def market_closes(args):
             raise ValueError(f"CSV ligne {reader.line_num} : date en double ou clôture invalide.") from error
         rows[day] = prices
     return rows
+
+
+EURONEXT_SOURCE = "Euronext Paris · transactions différées"
+EURONEXT_URL = (
+    "https://marketdata.euronext.com/data-reporting-service/trades-file/download/"
+    "ETFS_FUNDS/PREVIOUS_TRADING_DAY/PAR"
+)
+EURONEXT_PRODUCTS = ("IE000YU9K6K2", "LU1861132840", "CH1135202179")
+EURONEXT_NOTICE = (
+    "© {year} Euronext N.V. All Rights Reserved. The information, data, analysis and delayed "
+    "(pre- and post-)trade data contained herein (i) include the proprietary information of "
+    "Euronext and its content providers, (ii) may not be copied or further disseminated, "
+    "by any media whatsoever, except as specifically authorized by Euronext, (iii) do not "
+    "constitute investment advice, (iv) are provided solely for informational purposes and "
+    "(v) are not warranted to be complete, accurate or timely."
+)
+
+
+def euronext_snapshot(archive):
+    import csv
+    import io
+    import zipfile
+    from decimal import Decimal, InvalidOperation
+
+    last = {}
+    with zipfile.ZipFile(archive) as zipped:
+        member, = [entry for entry in zipped.infolist() if entry.filename.endswith(".csv")]
+        if member.file_size > 80_000_000:
+            raise ValueError("Le fichier Euronext décompressé dépasse 80 Mo.")
+        with io.TextIOWrapper(zipped.open(member), encoding="utf-8-sig") as file:
+            next(file, None)  # Mention d’Euronext précédant l’en-tête CSV.
+            for row in csv.DictReader(file):
+                isin = row["MifidInstrumentID"]
+                if (isin not in EURONEXT_PRODUCTS or row["Venue"] != "XPAR"
+                        or row["MifidCurrency"] != "EUR" or row["MmtMarketMechanism"] != "1"
+                        or row["MmtModificationIndicator"] != "-"
+                        or row["MmtContributionToPrice"] != "-"):
+                    continue
+                try:
+                    stamp = datetime.fromisoformat(row["TradingDateTime"])
+                    price = Decimal(row["MifidPrice"])
+                    if stamp.tzinfo is None or not price.is_finite() or price <= 0:
+                        continue
+                except (ValueError, InvalidOperation):
+                    continue
+                if isin not in last or stamp > last[isin][0]:
+                    last[isin] = stamp, price
+    missing = [isin for isin in EURONEXT_PRODUCTS if isin not in last]
+    if missing:
+        raise ValueError("Transactions admissibles absentes : " + ", ".join(missing))
+    days = {stamp.date() for stamp, _ in last.values()}
+    if len(days) != 1:
+        raise ValueError("Les transactions retenues ne datent pas de la même séance.")
+    return days.pop(), tuple(last[isin][1] for isin in EURONEXT_PRODUCTS)
+
+
+def collect_euronext(arguments):
+    import argparse
+    import csv
+    import io
+    import tempfile
+    import zipfile
+    from urllib.request import urlopen
+
+    parser = argparse.ArgumentParser(description="Archive les derniers échanges Euronext Paris.")
+    parser.add_argument("--historique", type=Path, default=Path("equinoxes-euronext.csv"))
+    args = parser.parse_args(arguments)
+    try:
+        with urlopen(EURONEXT_URL, timeout=30) as response:
+            content = response.read(12_000_001)
+        if len(content) > 12_000_000:
+            raise ValueError("Le téléchargement Euronext dépasse 12 Mo.")
+        day, prices = euronext_snapshot(io.BytesIO(content))
+        age = (datetime.now(timezone.utc).date() - day).days
+        if not 0 <= age <= 5:
+            raise ValueError(f"Le fichier Euronext est périmé ou daté dans le futur ({day}).")
+        from types import SimpleNamespace
+        path = args.historique
+        rows = market_closes(SimpleNamespace(csv=path, url=None)) if path.exists() else {}
+        rows[day] = prices
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="",
+                                         dir=path.parent, delete=False) as file:
+            temporary = Path(file.name)
+            try:
+                writer = csv.writer(file)
+                writer.writerow(["date", *(theme[1] for theme in THEMES)])
+                writer.writerows((session.isoformat(), *rows[session]) for session in sorted(rows))
+                file.close()
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
+        print(f"Euronext : séance du {day} enregistrée, {len(rows)} séances conservées.")
+    except (ValueError, OSError, KeyError, zipfile.BadZipFile) as error:
+        parser.exit(1, f"Collecte Euronext indisponible : {error}\n")
 
 
 def market_period(args):
@@ -755,10 +849,13 @@ def draw_market_chart(path, days, series, verdict, source, period):
 
     background, ink, muted = "#f7f4ec", "#202a2c", "#586365"
     figure = plt.figure(figsize=(12, 6.5), facecolor=background)
+    euronext = source == EURONEXT_SOURCE
     label = {"semaine": "LA SEMAINE", "mois": "LE MOIS", "ytd": "DEPUIS JANVIER"}[period]
     figure.text(.065, .91, label, fontsize=13, weight="bold", color="#146652")
     figure.text(.063, .807, "Equinoxes stratégies", fontsize=40, family="DejaVu Serif", color=ink)
-    figure.text(.065, .746, "L’évolution des valeurs auxquelles nous croyons.", fontsize=15, color=muted)
+    subtitle = ("Derniers prix échangés sur le carnet, en base 100" if euronext
+                else "L’évolution des valeurs auxquelles nous croyons.")
+    figure.text(.065, .746, subtitle, fontsize=15, color=muted)
     figure.text(.065, .697, f"{days[0]:%d/%m/%Y} → {days[-1]:%d/%m/%Y}", fontsize=11, color=muted)
     low = min(float(min(values)) for values in series)
     high = max(float(max(values)) for values in series)
@@ -786,8 +883,12 @@ def draw_market_chart(path, days, series, verdict, source, period):
             spine.set_visible(False)
     figure.add_artist(plt.Line2D([.065, .935], [.204, .204], transform=figure.transFigure, color="#c8cec5"))
     figure.text(.065, .115, verdict, fontsize=20, family="DejaVu Serif", weight="bold", color="#146652")
-    figure.text(.065, .049, f"Départ en base 100 · EUR · Source : {source} · Calculs Equinoxes stratégies",
-                fontsize=10, color=muted)
+    figure.text(.065, .079 if euronext else .049,
+                f"EUR · {source} · Calculs Equinoxes stratégies", fontsize=10, color=muted)
+    if euronext:
+        import textwrap
+        notice = EURONEXT_NOTICE.format(year=days[-1].year)
+        figure.text(.065, .009, textwrap.fill(notice, width=132), fontsize=7.5, color=muted)
     figure.savefig(path, dpi=144)
     plt.close(figure)
 
@@ -836,13 +937,25 @@ def market_main(arguments):
         if args.sortie.suffix.lower() != ".png":
             raise ValueError("La sortie doit être un fichier PNG.")
         start, args.cutoff = market_period(args)
-        days, series = market_series(market_closes(args), start, args.cutoff)
+        rows = market_closes(args)
+        if source == EURONEXT_SOURCE and args.periode == "semaine":
+            required = {start - timedelta(days=3)} | {
+                start + timedelta(days=i) for i in range(5)
+                if start + timedelta(days=i) <= args.cutoff
+            }
+            missing = sorted(required - rows.keys())
+            if missing:
+                raise ValueError("Séances manquantes : " + ", ".join(day.isoformat() for day in missing))
+        days, series = market_series(rows, start, args.cutoff)
         verdict = market_verdict(series, args.periode)
         draw_market_chart(args.sortie, days, series, verdict, source, args.periode)
         values = " · ".join(f"{theme[0]} {format_change(points[-1])}"
                             for theme, points in zip(THEMES, series))
         caption = f"Equinoxes stratégies · {days[-1]:%d/%m/%Y}\n{verdict}\n{values}\nSource : {source}."
-        args.sortie.with_suffix(".txt").write_text(caption + "\n", encoding="utf-8")
+        edition = caption
+        if source == EURONEXT_SOURCE:
+            edition += "\n\n" + EURONEXT_NOTICE.format(year=days[-1].year)
+        args.sortie.with_suffix(".txt").write_text(edition + "\n", encoding="utf-8")
         print(caption)
         if args.publier and os.getenv("DRY_RUN") != "1":
             alt = f"Courbes en base 100 du {days[0]:%d/%m/%Y} au {days[-1]:%d/%m/%Y}. {values}."
@@ -856,5 +969,7 @@ if __name__ == "__main__":
 
     if sys.argv[1:2] == ["marche"]:
         market_main(sys.argv[2:])
+    elif sys.argv[1:2] == ["collecter-euronext"]:
+        collect_euronext(sys.argv[2:])
     else:
         main()
