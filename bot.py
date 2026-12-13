@@ -740,6 +740,36 @@ def euronext_snapshot(archive):
     return days.pop(), tuple(last[isin][1] for isin in EURONEXT_PRODUCTS)
 
 
+def restore_sessions(rows, archive=Path('archive-euronext')):
+    from types import SimpleNamespace
+
+    # Keep the primary observations when both sources contain a session.
+    for path in sorted(archive.glob('*.csv')):
+        try:
+            saved = market_closes(SimpleNamespace(csv=path, url=None))
+        except (ValueError, OSError) as exc:
+            print(f'Archive ignorée ({path}) : {exc}')
+            continue
+        for day in saved.keys() - rows.keys():
+            rows[day] = saved[day]
+            print(f'Séance récupérée depuis {path} : {day}')
+
+
+def weekly_window(rows, start, cutoff):
+    baseline = start - timedelta(days=3)
+    expected = [baseline] + [start + timedelta(days=i) for i in range(5)
+                             if start + timedelta(days=i) <= cutoff]
+    available = [day for day in expected if day in rows]
+    if len(available) < 2:
+        raise ValueError('Deux séances au minimum sont nécessaires pour comparer les cours.')
+    missing = [day for day in expected if day not in rows]
+    note = ''
+    if missing:
+        note = 'Données absentes : ' + ', '.join(day.strftime('%d/%m') for day in missing)
+        print(note)
+    return {day: rows[day] for day in available}, available[1], available[-1], note
+
+
 def collect_euronext(arguments):
     import argparse
     import csv
@@ -763,6 +793,7 @@ def collect_euronext(arguments):
         from types import SimpleNamespace
         path = args.historique
         rows = market_closes(SimpleNamespace(csv=path, url=None)) if path.exists() else {}
+        restore_sessions(rows)
         rows[day] = prices
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="",
                                          dir=path.parent, delete=False) as file:
@@ -841,7 +872,7 @@ def market_verdict(series, period):
     return f"{label} {wording} · {result}" if period != "ytd" else f"{label} : {name} · {result}"
 
 
-def draw_market_chart(path, days, series, verdict, source, period):
+def draw_market_chart(path, days, series, verdict, source, period, note=""):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -856,6 +887,8 @@ def draw_market_chart(path, days, series, verdict, source, period):
     subtitle = ("Derniers prix échangés sur le carnet, en base 100" if euronext
                 else "L’évolution des valeurs auxquelles nous croyons.")
     figure.text(.065, .746, subtitle, fontsize=15, color=muted)
+    if note:
+        figure.text(.31, .697, note, fontsize=11, color="#994500")
     figure.text(.065, .697, f"{days[0]:%d/%m/%Y} → {days[-1]:%d/%m/%Y}", fontsize=11, color=muted)
     low = min(float(min(values)) for values in series)
     high = max(float(max(values)) for values in series)
@@ -938,20 +971,22 @@ def market_main(arguments):
             raise ValueError("La sortie doit être un fichier PNG.")
         start, args.cutoff = market_period(args)
         rows = market_closes(args)
-        if source == EURONEXT_SOURCE and args.periode == "semaine":
-            required = {start - timedelta(days=3)} | {
-                start + timedelta(days=i) for i in range(5)
-                if start + timedelta(days=i) <= args.cutoff
-            }
-            missing = sorted(required - rows.keys())
-            if missing:
-                raise ValueError("Séances manquantes : " + ", ".join(day.isoformat() for day in missing))
-        days, series = market_series(rows, start, args.cutoff)
+        note = ''
+        end = args.cutoff
+        if source == EURONEXT_SOURCE and args.periode == 'semaine':
+            if args.csv and args.csv.name == 'equinoxes-euronext.csv':
+                restore_sessions(rows)
+            rows, start, end, note = weekly_window(rows, start, end)
+        days, series = market_series(rows, start, end)
         verdict = market_verdict(series, args.periode)
-        draw_market_chart(args.sortie, days, series, verdict, source, args.periode)
+        if note:
+            verdict = f'Variation du {days[0]:%d/%m} au {days[-1]:%d/%m} · données partielles'
+        draw_market_chart(args.sortie, days, series, verdict, source, args.periode, note)
         values = " · ".join(f"{theme[0]} {format_change(points[-1])}"
                             for theme, points in zip(THEMES, series))
         caption = f"Equinoxes stratégies · {days[-1]:%d/%m/%Y}\n{verdict}\n{values}\nSource : {source}."
+        if note:
+            caption += "\n" + note
         edition = caption
         if source == EURONEXT_SOURCE:
             edition += "\n\n" + EURONEXT_NOTICE.format(year=days[-1].year)
@@ -959,7 +994,7 @@ def market_main(arguments):
         print(caption)
         if args.publier and os.getenv("DRY_RUN") != "1":
             alt = f"Courbes en base 100 du {days[0]:%d/%m/%Y} au {days[-1]:%d/%m/%Y}. {values}."
-            publish_market(args, args.sortie, caption, alt)
+            publish_market(args, args.sortie, caption, alt + (" " + note if note else ""))
     except (ValueError, OSError) as error:
         parser.exit(1, f"Édition indisponible : {error}\n")
 

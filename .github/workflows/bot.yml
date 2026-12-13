@@ -67,9 +67,62 @@ jobs:
           path: equinoxes-euronext.csv
           key: equinoxes-euronext-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: equinoxes-euronext-v1-
+      - name: Tester les éditions partielles et la récupération (sans publication)
+        if: inputs.mode == 'apercu-marche'
+        run: |
+          python - <<'PY'
+          from bot import weekly_window, restore_sessions, market_series
+          from datetime import date
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from decimal import Decimal
+          def d(n): return date(2026, 12, n)
+          rows = {d(i): (Decimal(i),) * 3 for i in [4, 7, 9, 10, 11]}
+          def check(data, first, last, warning):
+              subset, start, end, note = weekly_window(data, d(7), d(11))
+              days, series = market_series(subset, start, end)
+              assert (days[0], days[-1]) == (d(first), d(last))
+              assert (warning in note if warning else not note)
+          check(rows, 4, 11, '08/12')
+          check({k:v for k,v in rows.items() if k != d(4)}, 7, 11, '04/12')
+          check({k:v for k,v in rows.items() if k != d(11)}, 4, 10, '11/12')
+          with TemporaryDirectory() as folder:
+              Path(folder, 'historique.csv').write_text('date,spatial,robotique,crypto\n2026-12-08,8,8,8\n')
+              restore_sessions(rows, Path(folder))
+              check(rows, 4, 11, '')
+          try:
+              weekly_window({d(4): rows[d(4)]}, d(7), d(11))
+          except ValueError:
+              pass
+          else:
+              raise AssertionError('Une seule observation ne suffit pas')
+          PY
+      - name: Restaurer la sauvegarde indépendante
+        uses: actions/cache/restore@v4
+        with:
+          path: archive-euronext
+          key: secours-euronext-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: secours-euronext-v1-
       - name: Collecter la séance Euronext précédente
-        run: python bot.py collecter-euronext
+        id: collecte
+        continue-on-error: ${{ inputs.mode == 'apercu-marche' || github.event.schedule == '15 8 * * 6' }}
+        run: |
+          if [ ! -s equinoxes-euronext.csv ] && [ -s archive-euronext/historique.csv ]; then
+            cp archive-euronext/historique.csv equinoxes-euronext.csv
+          fi
+          python bot.py collecter-euronext || (sleep 15 && python bot.py collecter-euronext)
+      - name: Actualiser la sauvegarde après collecte
+        if: steps.collecte.outcome == 'success'
+        run: |
+          mkdir -p archive-euronext
+          cp equinoxes-euronext.csv archive-euronext/historique.csv
       - uses: actions/cache/save@v4
+        if: steps.collecte.outcome == 'success'
+        with:
+          path: archive-euronext
+          key: secours-euronext-v1-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/cache/save@v4
+        if: steps.collecte.outcome == 'success'
         with:
           path: equinoxes-euronext.csv
           key: equinoxes-euronext-v1-${{ github.run_id }}-${{ github.run_attempt }}
