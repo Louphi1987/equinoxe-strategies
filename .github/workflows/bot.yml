@@ -15,6 +15,7 @@ on:
           - actualites
           - apercu-marche
           - collecte-marche
+          - publication-marche-2026-12-19
 
 permissions:
   contents: read
@@ -105,7 +106,7 @@ jobs:
           restore-keys: secours-euronext-v1-
       - name: Collecter la séance Euronext précédente
         id: collecte
-        continue-on-error: ${{ inputs.mode == 'apercu-marche' || github.event.schedule == '15 8 * * 6' }}
+        continue-on-error: ${{ inputs.mode == 'apercu-marche' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'publication-marche-2026-12-19') || github.event.schedule == '15 8 * * 6' }}
         run: |
           if [ ! -s equinoxes-euronext.csv ] && [ -s archive-euronext/historique.csv ]; then
             cp archive-euronext/historique.csv equinoxes-euronext.csv
@@ -129,7 +130,7 @@ jobs:
 
       - name: Générer l’édition hebdomadaire
         id: edition
-        if: inputs.mode == 'apercu-marche' || github.event.schedule == '15 8 * * 6'
+        if: inputs.mode == 'apercu-marche' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'publication-marche-2026-12-19') || github.event.schedule == '15 8 * * 6'
         run: |
           python -m pip install -r requirements.txt
           python bot.py marche --csv equinoxes-euronext.csv             --source "Euronext Paris · transactions différées"
@@ -147,7 +148,7 @@ jobs:
       - name: Publier sur Bluesky
         if: >-
           steps.edition.outputs.ready == 'true' &&
-          github.event.schedule == '15 8 * * 6' && vars.PUBLISH_MARKET == 'true'
+          (github.event.schedule == '15 8 * * 6' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'publication-marche-2026-12-19')) && vars.PUBLISH_MARKET == 'true'
         env:
           BSKY_HANDLE: ${{ secrets.BSKY_HANDLE }}
           BSKY_PASSWORD: ${{ secrets.BSKY_PASSWORD }}
