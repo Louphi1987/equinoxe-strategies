@@ -936,7 +936,10 @@ def publish_market(args, image, caption, alt):
     profile = client.login(handle, password)
     repo = profile.did
     collection = "app.bsky.feed.post"
-    rkey = f"equinoxes-{args.periode}-{args.cutoff.isoformat()}"
+    # Identifiant TID stable par date d’édition et période (anti-doublon).
+    stamp = (args.cutoff - date(1970, 1, 1)).days * 86_400_000_000
+    tid = (stamp << 10) | {"semaine": 913, "mois": 914, "ytd": 915}[args.periode]
+    rkey = "".join("234567abcdefghijklmnopqrstuvwxyz"[(tid >> shift) & 31] for shift in range(60, -1, -5))
     blob = client.upload_blob(image.read_bytes()).blob
     client.com.atproto.repo.create_record({
         "repo": repo, "collection": collection, "rkey": rkey,
